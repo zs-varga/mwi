@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.13.0
+// @version      0.15.0
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -19,9 +19,10 @@
 
 /* Design notes (agreed 2026-12-11):
  * - Watched crafts are XP crafts: craft as many as possible while the batch's total profit stays >= 0.
- * - Hourly market data (game's marketplace.json) gives a best case per craft; crafts within CUTOFF of
- *   break-even stay on the check list. A live order book (20 levels per side, opened by the user) replaces
- *   the hourly prices of that item.
+ * - Hourly market data (game's marketplace.json) gives a best case per craft; crafts whose prices could
+ *   plausibly move to break-even (REACH_K x expected move, from each item's 24 h range) stay on the check list.
+ *   A live order book (20 levels per side, opened by the user) replaces the hourly prices of that item; how
+ *   soon it needs re-checking also follows the item's 24 h range.
  * - Own stock counts as extra supply priced at the item's range centre (live band midpoint when the item
  *   was opened, otherwise the dashboard's estimated centre).
  * - Ingredient amounts are reduced by Artisan (tea buff x (1 + drink concentration)); upgrade items are not.
@@ -35,7 +36,13 @@
 // ---------------------------------------------------------------------------------------------
 const CW = {
     TAX: 0.04,
-    CUTOFF: -0.05, // best-case margin a craft needs to stay on the check list
+    // Volatility (24 h in-range price range / median, from the dashboard). Expected relative move of a price
+    // over a time t: vol x sqrt(t / 24 h).
+    REACH_K: 2, // a craft is in range while its best-case margin >= -REACH_K x its expected move
+    DEFAULT_VOL: 0.05, // items without 24 h data
+    MIN_VOL: 0.005, // floor: a 0% range usually means no new orders, not a frozen price
+    STALE_MOVE: 0.005, // a live look counts as fully stale once its item has likely moved this much
+    DAY_MS: 24 * 60 * 60 * 1000,
     FRESH_MS: 2 * 60 * 1000, // live data this young counts as confirmed
     LIVE_MAX_MS: 60 * 60 * 1000, // live data older than this is no longer used
     BAND_TOLERANCE: 1.02, // hourly quotes outside centre x 0.9..1.1 (with this slack) are treated as unfillable
@@ -46,6 +53,67 @@ const CW = {
     COIN: '/items/coin',
     SKILLS: ['/action_types/cheesesmithing', '/action_types/crafting', '/action_types/tailoring'],
 };
+
+// Default watch list (fixed, agreed 2026-12-11): every Cheesesmithing, Crafting and Tailoring recipe giving at least
+// 240,000 base XP per hour (base XP / base time), from game data v1.20260927.0. 244 products.
+const DEFAULT_WATCH = [
+    'acrobatic_hood', 'acrobatic_hood_refined', 'advanced_alchemy_charm', 'advanced_attack_charm',
+    'advanced_brewing_charm', 'advanced_cheesesmithing_charm', 'advanced_cooking_charm', 'advanced_crafting_charm',
+    'advanced_defense_charm', 'advanced_enhancing_charm', 'advanced_foraging_charm', 'advanced_intelligence_charm',
+    'advanced_magic_charm', 'advanced_melee_charm', 'advanced_milking_charm', 'advanced_ranged_charm',
+    'advanced_stamina_charm', 'advanced_tailoring_charm', 'advanced_woodcutting_charm', 'alchemists_bottoms',
+    'alchemists_top', 'anchorbound_plate_body', 'anchorbound_plate_body_refined', 'anchorbound_plate_legs',
+    'anchorbound_plate_legs_refined', 'artificer_cape_refined', 'bishops_codex', 'bishops_codex_refined',
+    'black_bear_shoes', 'blazing_trident', 'blazing_trident_refined', 'blooming_trident',
+    'blooming_trident_refined', 'brewers_bottoms', 'brewers_top', 'celestial_alembic', 'celestial_brush',
+    'celestial_chisel', 'celestial_enhancer', 'celestial_hammer', 'celestial_hatchet', 'celestial_needle',
+    'celestial_pot', 'celestial_shears', 'celestial_spatula', 'centaur_boots', 'chance_cape_refined',
+    'chaotic_flail', 'chaotic_flail_refined', 'cheesemakers_bottoms', 'cheesemakers_top', 'chefs_bottoms',
+    'chefs_top', 'chimerical_chest_key', 'chimerical_quiver_refined', 'chrono_gloves', 'collectors_boots',
+    'colossus_plate_body', 'colossus_plate_legs', 'corsair_helmet', 'corsair_helmet_refined', 'crafters_bottoms',
+    'crafters_top', 'crushed_philosophers_stone', 'crushed_sunstone', 'culinary_cape_refined', 'cursed_bow',
+    'cursed_bow_refined', 'dairyhands_bottoms', 'dairyhands_top', 'demonic_plate_body', 'demonic_plate_legs',
+    'dodocamel_gauntlets', 'dodocamel_gauntlets_refined', 'earrings_of_armor', 'earrings_of_critical_strike',
+    'earrings_of_rare_find', 'earrings_of_regeneration', 'earrings_of_resistance', 'enchanted_chest_key',
+    'enchanted_cloak_refined', 'enchanted_gloves', 'enhancers_bottoms', 'enhancers_top', 'expert_alchemy_charm',
+    'expert_attack_charm', 'expert_brewing_charm', 'expert_cheesesmithing_charm', 'expert_cooking_charm',
+    'expert_crafting_charm', 'expert_defense_charm', 'expert_enhancing_charm', 'expert_foraging_charm',
+    'expert_intelligence_charm', 'expert_magic_charm', 'expert_melee_charm', 'expert_milking_charm',
+    'expert_ranged_charm', 'expert_stamina_charm', 'expert_tailoring_charm', 'expert_woodcutting_charm',
+    'eye_watch', 'fighter_necklace', 'flaming_robe_bottoms', 'flaming_robe_top', 'fluffy_red_hat',
+    'foragers_bottoms', 'foragers_top', 'frost_staff', 'furious_spear', 'furious_spear_refined',
+    'gatherer_cape_refined', 'giant_pouch', 'gluttonous_pouch', 'grandmaster_alchemy_charm',
+    'grandmaster_attack_charm', 'grandmaster_brewing_charm', 'grandmaster_cheesesmithing_charm',
+    'grandmaster_cooking_charm', 'grandmaster_crafting_charm', 'grandmaster_defense_charm',
+    'grandmaster_enhancing_charm', 'grandmaster_foraging_charm', 'grandmaster_intelligence_charm',
+    'grandmaster_magic_charm', 'grandmaster_melee_charm', 'grandmaster_milking_charm', 'grandmaster_ranged_charm',
+    'grandmaster_stamina_charm', 'grandmaster_tailoring_charm', 'grandmaster_woodcutting_charm', 'granite_bludgeon',
+    'griffin_bulwark', 'griffin_bulwark_refined', 'griffin_chaps', 'griffin_tunic', 'grizzly_bear_shoes',
+    'guzzling_pouch', 'icy_robe_bottoms', 'icy_robe_top', 'infernal_battlestaff', 'jackalope_staff',
+    'knights_aegis', 'knights_aegis_refined', 'kraken_chaps', 'kraken_chaps_refined', 'kraken_tunic',
+    'kraken_tunic_refined', 'large_pouch', 'lumberjacks_bottoms', 'lumberjacks_top', 'luna_robe_bottoms',
+    'luna_robe_top', 'maelstrom_plate_body', 'maelstrom_plate_body_refined', 'maelstrom_plate_legs',
+    'maelstrom_plate_legs_refined', 'magicians_hat', 'magicians_hat_refined', 'magnetic_gloves', 'manticore_shield',
+    'marine_chaps', 'marine_tunic', 'marksman_bracers', 'marksman_bracers_refined', 'master_alchemy_charm',
+    'master_attack_charm', 'master_brewing_charm', 'master_cheesesmithing_charm', 'master_cooking_charm',
+    'master_crafting_charm', 'master_defense_charm', 'master_enhancing_charm', 'master_foraging_charm',
+    'master_intelligence_charm', 'master_magic_charm', 'master_melee_charm', 'master_milking_charm',
+    'master_ranged_charm', 'master_stamina_charm', 'master_tailoring_charm', 'master_woodcutting_charm',
+    'medium_pouch', 'mirror_of_protection', 'necklace_of_efficiency', 'necklace_of_speed', 'necklace_of_wisdom',
+    'panda_gloves', 'pathbreaker_boots', 'pathbreaker_boots_refined', 'pathfinder_boots',
+    'pathfinder_boots_refined', 'pathseeker_boots', 'pathseeker_boots_refined', 'philosophers_earrings',
+    'philosophers_mirror', 'philosophers_necklace', 'philosophers_ring', 'pirate_chest_key', 'polar_bear_shoes',
+    'ranger_necklace', 'red_culinary_hat', 'regal_sword', 'regal_sword_refined', 'revenant_chaps', 'revenant_tunic',
+    'ring_of_armor', 'ring_of_critical_strike', 'ring_of_rare_find', 'ring_of_regeneration', 'ring_of_resistance',
+    'rippling_trident', 'rippling_trident_refined', 'royal_fire_robe_bottoms', 'royal_fire_robe_bottoms_refined',
+    'royal_fire_robe_top', 'royal_fire_robe_top_refined', 'royal_nature_robe_bottoms',
+    'royal_nature_robe_bottoms_refined', 'royal_nature_robe_top', 'royal_nature_robe_top_refined',
+    'royal_water_robe_bottoms', 'royal_water_robe_bottoms_refined', 'royal_water_robe_top',
+    'royal_water_robe_top_refined', 'sighted_bracers', 'sinister_cape_refined', 'sinister_chest_key',
+    'sorcerer_boots', 'soul_hunter_crossbow', 'spiked_bulwark', 'stalactite_spear', 'sundering_crossbow',
+    'sundering_crossbow_refined', 'tailors_bottoms', 'tailors_top', 'treant_shield', 'vampire_fang_dirk',
+    'vampiric_bow', 'vision_helmet', 'vision_shield', 'watchful_relic', 'werewolf_slasher', 'wizard_necklace'
+].map((slug) => '/items/' + slug);
 
 // ---------------------------------------------------------------------------------------------
 // Pure calculation (no DOM, no game access) - exported for tests at the bottom of the file
@@ -230,7 +298,7 @@ function walk(shape, views, inventory, coins = Infinity) {
  * Evaluate every watched craft and build the check list.
  * ctx: {clientData, watched:[hrid], live:{hrid:book}, snapshot:{marketData, timestamp}|null,
  *       centres:{hrid:number}, inventory:{hrid:count}, artisan:{actionType:number},
- *       xpMult:{actionType:number} (1 + wisdom), now}
+ *       xpMult:{actionType:number} (1 + wisdom), vol:{hrid:{a,b}} (24 h relative range), now}
  */
 function evaluate(ctx) {
     const { clientData, now } = ctx;
@@ -244,6 +312,15 @@ function evaluate(ctx) {
         return viewCache[hrid];
     };
     const tradable = (hrid) => hrid !== CW.COIN && clientData.itemDetailMap[hrid] && clientData.itemDetailMap[hrid].isTradable;
+    // 24 h relative range of an item's ask ('a') or bid ('b'), with fallbacks
+    const volOf = (hrid, side) => {
+        const v = ctx.vol && ctx.vol[hrid];
+        let x = v ? v[side] : null;
+        if (x == null && v) x = v.a != null ? v.a : v.b;
+        if (x == null) x = CW.DEFAULT_VOL;
+        return Math.max(x, CW.MIN_VOL);
+    };
+    const drift = (vol, ageMs) => vol * Math.sqrt(Math.max(ageMs, 0) / CW.DAY_MS);
 
     const crafts = [];
     for (const productHrid of ctx.watched) {
@@ -260,7 +337,15 @@ function evaluate(ctx) {
         const allLive = items.every((h) => views[h].src === 'live');
         const allFresh = allLive && items.every((h) => now - views[h].t < CW.FRESH_MS);
         const oldest = Math.min(...items.map((h) => views[h].t || 0));
-        const inRange = bc.margin != null && bc.margin >= CW.CUTOFF;
+        // How far the craft's margin could plausibly move since its data was read: product bid up, ingredient asks down
+        let reach = null;
+        if (bc.margin != null) {
+            const age = (h) => now - (views[h].t || 0);
+            let coinsMove = (bc.income || 0) * drift(volOf(shape.product, 'b'), age(shape.product));
+            for (const h of Object.keys(bc.shares)) if (h !== CW.COIN && views[h]) coinsMove += bc.shares[h] * drift(volOf(h, 'a'), age(h));
+            reach = bc.cost > 0 ? coinsMove / bc.cost : 0;
+        }
+        const inRange = bc.margin != null && (bc.margin >= 0 || bc.margin >= -CW.REACH_K * reach);
         const coins = ctx.inventory[CW.COIN] != null ? ctx.inventory[CW.COIN] : Infinity;
         const baseXp = (recipe.experienceGain && recipe.experienceGain.value) || 0;
         const xp = baseXp * ((ctx.xpMult && ctx.xpMult[recipe.type]) || 1);
@@ -270,7 +355,7 @@ function evaluate(ctx) {
         crafts.push({
             product: productHrid, action: recipe.hrid, type: recipe.type, xp: recipe.experienceGain && recipe.experienceGain.value,
             shape, items, margin: bc.margin, perCraft, xp, priceXp, reason: bc.reason, shares: bc.shares, cost: bc.cost,
-            inRange, allLive, allFresh, oldest, result,
+            inRange, reach, allLive, allFresh, oldest, result,
         });
     }
 
@@ -286,7 +371,9 @@ function evaluate(ctx) {
     const checklist = Object.keys(score).map((h) => {
         const live = ctx.live[h];
         const age = live ? now - live.t : Infinity;
-        const stale = age === Infinity ? 1 : age < CW.FRESH_MS ? 0 : Math.min(1, Math.max(0.05, age / CW.LIVE_MAX_MS));
+        // Stale in proportion to how far the item has likely moved since it was opened (stable items stay fresh longer)
+        const vol = Math.max(volOf(h, 'a'), volOf(h, 'b'));
+        const stale = age === Infinity ? 1 : age < CW.FRESH_MS ? 0 : Math.min(1, Math.max(0.01, drift(vol, age) / CW.STALE_MOVE));
         return { hrid: h, age, priority: score[h] * stale };
     });
     checklist.sort((a, b) => b.priority - a.priority || b.age - a.age);
@@ -295,7 +382,7 @@ function evaluate(ctx) {
 
 // Tests (node) import the pure part and stop here.
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { CW, findRecipe, drinkConcentration, artisanBonus, craftShape, itemView, bestCase, walk, evaluate };
+    module.exports = { CW, DEFAULT_WATCH, findRecipe, drinkConcentration, artisanBonus, craftShape, itemView, bestCase, walk, evaluate };
 } else {
     main();
 }
@@ -479,7 +566,7 @@ function main() {
     }
     async function refreshDashboard() {
         if (S.dashLoading) return;
-        if (S.dash && Date.now() - S.dash.fetchedAt < CW.DASHBOARD_MAX_AGE_MS) return;
+        if (S.dash && S.dash.vol && Date.now() - S.dash.fetchedAt < CW.DASHBOARD_MAX_AGE_MS) return;
         S.dashLoading = true;
         try {
             const gz = await gmGet(CW.DASHBOARD_URL + '?t=' + Date.now());
@@ -489,9 +576,16 @@ function main() {
             const centres = {};
             const res = db.exec('SELECT i.hrid, c.centre FROM current c JOIN item i USING(item_id) WHERE c.level = 0 AND c.centre > 0');
             for (const [h, c] of (res[0] && res[0].values) || []) centres[h] = c;
+            // 24 h in-range price range relative to the median, per side (needs at least 12 hourly points)
+            const vol = {};
+            const vr = db.exec(`SELECT i.hrid, s.field, s.mn, s.mx, s.med FROM span_stats s JOIN item i USING(item_id)
+                                WHERE s.span_secs = 86400 AND s.n >= 12 AND s.med > 0`);
+            for (const [h, f, mn, mx, med] of (vr[0] && vr[0].values) || []) {
+                (vol[h] = vol[h] || {})[f === 'ask' ? 'a' : 'b'] = (mx - mn) / med;
+            }
             const meta = db.exec("SELECT value FROM meta WHERE key = 'latest_ts'");
             db.close();
-            S.dash = { fetchedAt: Date.now(), latestTs: meta[0] ? Number(meta[0].values[0][0]) : 0, centres };
+            S.dash = { fetchedAt: Date.now(), latestTs: meta[0] ? Number(meta[0].values[0][0]) : 0, centres, vol };
             GM_setValue('cw_dash', S.dash);
             S.dashError = null;
         } catch (e) {
@@ -578,6 +672,7 @@ function main() {
         .cw-status { opacity: 0.75; font-size: 0.78rem; line-height: 1.5; }
         .cw-warn { color: #fbbf24; }
         .cw-icon { width: 20px; height: 20px; vertical-align: middle; margin-right: 6px; flex: none; }
+        .cw-default { margin-top: 12px; opacity: 0.8; }
         .cw-next { width: 100%; box-sizing: border-box; justify-content: center; padding: 8px 12px; font-size: 0.95rem; margin-top: 4px; }
         .cw-row { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid rgba(255,255,255,0.15);
                   border-radius: 6px; background: rgba(255,255,255,0.05); cursor: pointer; }
@@ -717,6 +812,16 @@ function main() {
     }
 
     // ---------- rendering ----------
+    // Button that adds the default list's crafts that are not watched yet (keeps your own additions)
+    function missingDefaults() {
+        const cd = clientData();
+        return cd ? DEFAULT_WATCH.filter((h) => !S.watched.includes(h) && findRecipe(cd, h)) : [];
+    }
+    function defaultButton() {
+        const missing = missingDefaults();
+        if (!missing.length) return '';
+        return `<div class="cw-row cw-next cw-default" title="Recipes with at least 240k base XP per hour">Add default list (${missing.length} more crafts)</div>`;
+    }
     let renderTimer = null;
     function scheduleRender() {
         if (renderTimer) return;
@@ -732,7 +837,7 @@ function main() {
         const xpMult = xpMultBySkill();
         const res = evaluate({
             clientData: cd, watched: S.watched, live: S.live, snapshot: S.snapshot,
-            centres: (S.dash && S.dash.centres) || {}, inventory: inventory(), artisan, xpMult, now,
+            centres: (S.dash && S.dash.centres) || {}, vol: (S.dash && S.dash.vol) || {}, inventory: inventory(), artisan, xpMult, now,
         });
 
         // Only problems are shown: missing hourly prices or range centres
@@ -741,13 +846,14 @@ function main() {
         if (!S.dash && !S.dashLoading) problems.push('Range centres not loaded' + (S.dashError ? ' (' + esc(S.dashError) + ')' : '') + '.');
         let html = problems.length ? `<div class="cw-status cw-warn">${problems.join(' ')}</div>` : '';
         if (!S.watched.length) {
-            html += '<p class="cw-muted">No watched crafts yet. Click a product item anywhere in the game and choose "Watch craft".</p>';
+            html += '<p class="cw-muted">No watched crafts yet. Click a product item anywhere in the game and choose "Watch craft", or add the default list.</p>';
+            html += defaultButton();
             p.innerHTML = html;
             return;
         }
 
         // Check list
-        if (!res.checklist.length) html += '<div class="cw-muted">Nothing to check: no watched craft is within ' + (-CW.CUTOFF * 100) + '% of break-even.</div>';
+        if (!res.checklist.length) html += '<div class="cw-muted">Nothing to check: no watched craft is within reach of break-even.</div>';
         else {
             const c = res.checklist[0]; // only the most decisive item
             html += `<div class="cw-row cw-next${c.priority === 0 ? ' cw-fresh' : ''}" data-hrid="${esc(c.hrid)}" title="Open in the marketplace">`
@@ -766,7 +872,7 @@ function main() {
         for (const c of crafts) {
             let cells;
             if (c.error || c.margin == null) cells = `<td colspan="3" class="cw-muted">${esc(c.error || c.reason)}</td>`;
-            else if (!c.inRange) cells = `<td colspan="3" class="cw-muted">below ${pct(CW.CUTOFF)}</td>`;
+            else if (!c.inRange) cells = `<td colspan="3" class="cw-muted" title="Likely price move: ±${(CW.REACH_K * c.reach * 100).toFixed(1)}%">out of reach (±${(CW.REACH_K * c.reach * 100).toFixed(1)}%)</td>`;
             else if (!c.result) cells = '<td colspan="3" class="cw-muted">open all items</td>';
             else {
                 const r = c.result;
@@ -789,10 +895,17 @@ function main() {
                 + `<td><span class="cw-x" data-unwatch="${esc(c.product)}" title="Stop watching">✕</span></td></tr>`;
         }
         html += '</table>';
+        html += defaultButton();
 
         p.innerHTML = html;
         p.querySelectorAll('[data-action]').forEach((td) => td.addEventListener('click', () => openAction(td.dataset.action, Number(td.dataset.count))));
         p.querySelectorAll('.cw-row[data-hrid]').forEach((r) => r.addEventListener('click', () => openItem(r.dataset.hrid)));
+        const addDefault = p.querySelector('.cw-default');
+        if (addDefault) addDefault.addEventListener('click', () => {
+            S.watched = [...S.watched, ...missingDefaults()];
+            saveWatched();
+            render();
+        });
         p.querySelectorAll('[data-unwatch]').forEach((x) => x.addEventListener('click', () => {
             S.watched = S.watched.filter((h) => h !== x.dataset.unwatch);
             saveWatched();
