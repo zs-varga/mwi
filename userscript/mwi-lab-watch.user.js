@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MWI Lab Watch
 // @namespace    mwi-lab-watch
-// @version      0.2.0
-// @description  Live win chance and restart signal for labyrinth fights and skilling rooms. Read only.
+// @version      0.2.1
+// @description  Live win chance and restart signal for labyrinth fights. Read only.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
 // @run-at       document-start
@@ -59,6 +59,8 @@
         LIVE_SIMS: 3000,
         LIVE_BUDGET_MS: 400,
         E_SIMS: 8000,
+        SILENT_MS: 8000, // a fight with no update for this long has been left
+        SHOW_SKILLING: false, // the box is for fights only
         QUIET_MS: 5000, // no restart signal this early: nothing has happened yet
         SLICE_MS: 20,
         REFRESH_MS: 1000,
@@ -837,6 +839,8 @@
             monsterHrid,
             name: M.name || info.name || tail(monsterHrid),
             t0: S.now(),
+            seenAt: S.now(),
+            battleId: msg.battleId,
             fresh,
             sim,
             seen: { p: side(sim.p, P), m: side(sim.m, M) },
@@ -855,7 +859,8 @@
     /** Apply one battle_updated to the tracked state. */
     function updateFight(msg) {
         const F = S.fight;
-        if (!F || F.over) return;
+        if (!F || F.over || msg.battleId !== F.battleId) return;
+        F.seenAt = S.now();
         const sim = F.sim;
         const t = S.now() - F.t0;
         sim.t = t;
@@ -1053,7 +1058,7 @@
         if (F) {
             render();
             if (!F.over) computeE(F, S.job);
-        } else if (S.skill) renderSkill(skillAdvice(S.skill, CFG.RESTART_SECONDS));
+        } else if (CFG.SHOW_SKILLING && S.skill) renderSkill(skillAdvice(S.skill, CFG.RESTART_SECONDS));
         else show(['Lab watch on'], false);
     }
 
@@ -1087,6 +1092,17 @@
         panel.addEventListener('pointercancel', drop);
     }
 
+    /** A lab fight is running: begun, not decided, not timed out and still sending updates. */
+    function inFight() {
+        const F = S.fight;
+        const now = S.now();
+        return !!F && !F.over && now - F.seenAt < CFG.SILENT_MS && now - F.t0 <= CFG.ROOM_MS + 1000;
+    }
+
+    function updateVisibility() {
+        if (panel) panel.style.display = inFight() || (CFG.SHOW_SKILLING && S.skill) ? 'flex' : 'none';
+    }
+
     /** One line in the box; the rest is in the tooltip. */
     function show(lines, alert) {
         if (typeof document === 'undefined' || !document.body) return;
@@ -1117,6 +1133,7 @@
         label.title = lines.slice(1).join('\n');
         panel.style.borderColor = alert ? '#ff4d4d' : '#44507a';
         panel.style.background = alert ? '#5a1414f2' : '#1d2233ee';
+        updateVisibility();
     }
 
     function render() {
@@ -1179,6 +1196,7 @@
                 break;
             case 'new_battle':
                 startFight(m);
+                updateVisibility();
                 break;
             case 'battle_updated':
                 updateFight(m);
@@ -1187,7 +1205,8 @@
                 S.fight = null;
                 S.job += 1;
                 S.skill = m;
-                if (S.enabled) renderSkill(skillAdvice(m, CFG.RESTART_SECONDS));
+                if (CFG.SHOW_SKILLING && S.enabled) renderSkill(skillAdvice(m, CFG.RESTART_SECONDS));
+                updateVisibility();
                 break;
             default:
         }
@@ -1226,9 +1245,6 @@
     } else {
         try { S.enabled = W.localStorage.getItem(ENABLED_KEY) === '1'; } catch (e) { /* stays off */ }
         hook();
-        const start = () => show([S.enabled ? 'Lab watch on' : 'Lab watch off'], false);
-        if (document.body) start();
-        else document.addEventListener('DOMContentLoaded', start);
-        setInterval(refresh, CFG.REFRESH_MS);
+        setInterval(() => { updateVisibility(); refresh(); }, CFG.REFRESH_MS);
     }
 })();
