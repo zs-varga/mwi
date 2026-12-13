@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MWI Lab Watch
 // @namespace    mwi-lab-watch
-// @version      0.2.1
-// @description  Live win chance and restart signal for labyrinth fights. Read only.
+// @version      0.2.2
+// @description  Live win chance and restart signal for labyrinth fights and skilling rooms. Read only.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
 // @run-at       document-start
@@ -60,7 +60,6 @@
         LIVE_BUDGET_MS: 400,
         E_SIMS: 8000,
         SILENT_MS: 8000, // a fight with no update for this long has been left
-        SHOW_SKILLING: false, // the box is for fights only
         QUIET_MS: 5000, // no restart signal this early: nothing has happened yet
         SLICE_MS: 20,
         REFRESH_MS: 1000,
@@ -1054,12 +1053,12 @@
         S.job += 1; // stops any running calculation
         const F = S.fight;
         if (F) F.estimate = null;
+        if (!F && S.skill) return showSkill();
         if (!on) return render();
         if (F) {
             render();
             if (!F.over) computeE(F, S.job);
-        } else if (CFG.SHOW_SKILLING && S.skill) renderSkill(skillAdvice(S.skill, CFG.RESTART_SECONDS));
-        else show(['Lab watch on'], false);
+        } else show(['Lab watch on'], false);
     }
 
     /** Keep the whole box on screen and move it there. */
@@ -1099,8 +1098,22 @@
         return !!F && !F.over && now - F.seenAt < CFG.SILENT_MS && now - F.t0 <= CFG.ROOM_MS + 1000;
     }
 
+    /** A skilling room is running: not cleared, time left, and its last update is about one action old. */
+    function inSkillRoom() {
+        if (!S.skill) return false;
+        const m = S.skill.msg;
+        const action = m.actionTimeMs || 10000;
+        const cleared = m.targetLevel != null ? m.currentEnhLevel >= m.targetLevel : m.currentWorkValue >= m.targetWorkValue;
+        return !cleared && (m.actionCounter || 0) + 1 <= Math.floor(CFG.ROOM_MS / action) && S.now() - S.skill.seenAt < action + 5000;
+    }
+
     function updateVisibility() {
-        if (panel) panel.style.display = inFight() || (CFG.SHOW_SKILLING && S.skill) ? 'flex' : 'none';
+        if (panel) panel.style.display = inFight() || inSkillRoom() ? 'flex' : 'none';
+    }
+
+    function showSkill() {
+        if (S.enabled) renderSkill(skillAdvice(S.skill.msg, CFG.RESTART_SECONDS));
+        else show(['Lab watch off'], false);
     }
 
     /** One line in the box; the rest is in the tooltip. */
@@ -1204,9 +1217,8 @@
             case 'labyrinth_room_progress':
                 S.fight = null;
                 S.job += 1;
-                S.skill = m;
-                if (CFG.SHOW_SKILLING && S.enabled) renderSkill(skillAdvice(m, CFG.RESTART_SECONDS));
-                updateVisibility();
+                S.skill = { msg: m, seenAt: S.now() };
+                showSkill();
                 break;
             default:
         }
