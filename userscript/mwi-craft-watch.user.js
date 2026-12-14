@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.15.0
+// @version      0.15.1
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -13,8 +13,8 @@
 // @grant        unsafeWindow
 // @connect      zs-varga.github.io
 // @require      https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js
-// @downloadURL  https://raw.githubusercontent.com/zs-varga/mwi/craft-watch/userscript/mwi-craft-watch.user.js
-// @updateURL    https://raw.githubusercontent.com/zs-varga/mwi/craft-watch/userscript/mwi-craft-watch.user.js
+// @downloadURL  https://raw.githubusercontent.com/zs-varga/mwi/main/userscript/mwi-craft-watch.user.js
+// @updateURL    https://raw.githubusercontent.com/zs-varga/mwi/main/userscript/mwi-craft-watch.user.js
 // ==/UserScript==
 
 /* Design notes (agreed 2026-12-11):

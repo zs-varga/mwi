@@ -1,15 +1,15 @@
 // ==UserScript==
 // @name         MWI Task List
 // @namespace    zs-varga.mwi
-// @version      0.5.1
+// @version      0.5.2
 // @description  Shopping and Actions tabs on the Tasks screen for your skilling tasks. A shopping line opens Buy Now with the amount filled in. You confirm every purchase and start every action yourself.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
 // @run-at       document-start
 // @grant        GM_addStyle
 // @grant        unsafeWindow
-// @downloadURL  https://raw.githubusercontent.com/zs-varga/mwi/task-list/userscript/mwi-task-list.user.js
-// @updateURL    https://raw.githubusercontent.com/zs-varga/mwi/task-list/userscript/mwi-task-list.user.js
+// @downloadURL  https://raw.githubusercontent.com/zs-varga/mwi/main/userscript/mwi-task-list.user.js
+// @updateURL    https://raw.githubusercontent.com/zs-varga/mwi/main/userscript/mwi-task-list.user.js
 // ==/UserScript==
 
 /* Rules (agreed 2026-12-14):

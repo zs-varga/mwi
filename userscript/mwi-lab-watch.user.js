@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         MWI Lab Watch
 // @namespace    mwi-lab-watch
-// @version      0.2.2
+// @version      0.2.3
 // @description  Live win chance and restart signal for labyrinth fights and skilling rooms. Read only.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
 // @run-at       document-start
 // @grant        unsafeWindow
-// @downloadURL  https://raw.githubusercontent.com/zs-varga/mwi/lab-watch/userscript/mwi-lab-watch.user.js
-// @updateURL    https://raw.githubusercontent.com/zs-varga/mwi/lab-watch/userscript/mwi-lab-watch.user.js
+// @downloadURL  https://raw.githubusercontent.com/zs-varga/mwi/main/userscript/mwi-lab-watch.user.js
+// @updateURL    https://raw.githubusercontent.com/zs-varga/mwi/main/userscript/mwi-lab-watch.user.js
 // ==/UserScript==
 
 /*
