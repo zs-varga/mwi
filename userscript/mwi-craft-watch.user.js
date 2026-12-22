@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.15.1
+// @version      0.16.0
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -23,8 +23,9 @@
  *   plausibly move to break-even (REACH_K x expected move, from each item's 24 h range) stay on the check list.
  *   A live order book (20 levels per side, opened by the user) replaces the hourly prices of that item; how
  *   soon it needs re-checking also follows the item's 24 h range.
- * - Own stock counts as extra supply priced at the item's range centre (live band midpoint when the item
- *   was opened, otherwise the dashboard's estimated centre).
+ * - Own stock counts as extra supply. Units the script saw you buy are priced at what you paid (kept as lots
+ *   at real order book prices); the rest at the item's range centre (live band midpoint when the item was
+ *   opened, otherwise the dashboard's estimated centre). When stock drops, the cheapest lots go first.
  * - Ingredient amounts are reduced by Artisan (tea buff x (1 + drink concentration)); upgrade items are not.
  * - Ignored on purpose: essence / rare drops, tea cost, efficiency.
  */
@@ -192,25 +193,100 @@ function itemView(live, snap, snapTs, dashCentre, now) {
     return { src: snap ? 'hourly' : 'none', t: snapTs || 0, asks: null, bids: null, centre: dashCentre, bestAsk, bestBid };
 }
 
-/** Cheapest unit price for an input at the top of the book, counting own stock at the centre. */
-function bestUnitCost(hrid, view, owned) {
+// ---------------------------------------------------------------------------------------------
+// Purchase record: lots are [{price, qty}] per item
+// ---------------------------------------------------------------------------------------------
+
+/** Own stock as price levels: recorded lots at what was paid, the rest at the centre (skipped without one). */
+function stockLevels(owned, lots, centre) {
+    const levels = [];
+    let left = owned || 0;
+    for (const l of [...(lots || [])].sort((a, b) => a.price - b.price)) {
+        const qty = Math.min(l.qty, left);
+        if (qty > 0) levels.push({ price: l.price, qty });
+        left -= qty;
+    }
+    if (left > 0 && centre > 0) levels.push({ price: centre, qty: left });
+    return levels;
+}
+
+/** Remove n units from the lots, cheapest first. */
+function consumeLots(lots, n) {
+    const out = [];
+    for (const l of [...(lots || [])].sort((a, b) => a.price - b.price)) {
+        const used = Math.min(l.qty, Math.max(n, 0));
+        n -= used;
+        if (l.qty > used) out.push({ price: l.price, qty: l.qty - used });
+    }
+    return out;
+}
+
+/** The ask levels an instant buy of qty up to limit would take, or null if the book does not hold that many. */
+function walkAsks(asks, limit, qty) {
+    const lots = [];
+    let left = qty;
+    for (const o of asks || []) {
+        if (left <= 0 || o.price > limit) break;
+        const take = Math.min(o.quantity, left);
+        const last = lots[lots.length - 1];
+        if (last && last.price === o.price) last.qty += take;
+        else if (take > 0) lots.push({ price: o.price, qty: take });
+        left -= take;
+    }
+    return left > 0 ? null : lots;
+}
+
+/** How many of a buy order's filled units have reached the inventory. */
+const claimedCount = (listing) => (listing.filledQuantity || 0) - (listing.unclaimedItemCount || 0);
+
+/**
+ * Lots bought according to one listing update.
+ * recorded: claimed units already seen for this listing (undefined: a new listing)
+ * change: {spent: coins, gained: {hrid: count}} from the item update just before, or null
+ * books: ask lists seen before the buy, newest first
+ * Returns {claimed, lots, book}: book is the index of the ask list that matched the coins paid, or -1.
+ */
+function listingLots(listing, recorded, change, books) {
+    const claimed = claimedCount(listing);
+    const qty = claimed - (recorded || 0);
+    const none = { claimed, lots: [], book: -1 };
+    if (listing.isSell || listing.enhancementLevel > 0 || qty <= 0) return none;
+    const limit = listing.price;
+    // A new order that just took coins: an instant buy (or the instant part of a buy order)
+    if (recorded === undefined && change && change.spent > 0 && (change.gained[listing.itemHrid] || 0) >= qty) {
+        const reserved = listing.status === '/market_listing_status/active' ? limit * (listing.orderQuantity - listing.filledQuantity) : 0;
+        const paid = change.spent - reserved;
+        if (paid > 0 && paid <= limit * qty + 0.5) {
+            for (let i = 0; i < books.length; i++) {
+                const lots = walkAsks(books[i], limit, qty);
+                if (lots && Math.abs(lots.reduce((sum, l) => sum + l.price * l.qty, 0) - paid) < 0.5) return { claimed, lots, book: i };
+            }
+            return { claimed, lots: [{ price: paid / qty, qty }], book: -1 };
+        }
+    }
+    // A buy order claimed later: coins left when it was placed, at the order's price
+    return { claimed, lots: [{ price: limit, qty }], book: -1 };
+}
+
+/** Cheapest unit price for an input at the top of the book, counting own stock. */
+function bestUnitCost(hrid, view, owned, lots) {
     if (hrid === CW.COIN) return 1;
     let best = view.bestAsk != null ? view.bestAsk : Infinity;
-    if (owned > 0 && view.centre > 0) best = Math.min(best, view.centre);
+    for (const l of stockLevels(owned, lots, view.centre)) best = Math.min(best, l.price);
     return best;
 }
 
 /**
  * Best-case margin of a craft at the top of the book.
- * views: hrid -> itemView, inventory: hrid -> count
+ * views: hrid -> itemView, inventory: hrid -> count, lots: hrid -> recorded purchases
  */
-function bestCase(shape, views, inventory) {
+function bestCase(shape, views, inventory, lots = {}) {
     const pv = views[shape.product];
     const income = pv && pv.bestBid != null ? shape.outCount * pv.bestBid * (1 - CW.TAX) : null;
     let cost = 0;
     const shares = {};
     for (const inp of shape.inputs) {
-        const unit = bestUnitCost(inp.hrid, views[inp.hrid] || {}, inventory[inp.hrid] || 0);
+        const unit = bestUnitCost(inp.hrid, views[inp.hrid] || {}, inventory[inp.hrid] || 0, lots[inp.hrid]);
         shares[inp.hrid] = (shares[inp.hrid] || 0) + inp.amount * unit;
         cost += inp.amount * unit;
     }
@@ -226,14 +302,13 @@ function bestCase(shape, views, inventory) {
  * capped means the visible book ran out first ("at least"); affordable is how many crafts the coins
  * cover (market purchases cost coins, own stock does not; Infinity when coins never run out).
  */
-function walk(shape, views, inventory, coins = Infinity) {
-    // Supply per input: live asks plus own stock at the centre, cheapest first
+function walk(shape, views, inventory, coins = Infinity, lots = {}) {
+    // Supply per input: live asks plus own stock (paid price or centre), cheapest first
     const supplies = shape.inputs.map((inp) => {
         if (inp.hrid === CW.COIN) return { amount: inp.amount, levels: [{ price: 1, qty: Infinity, cash: true }] };
         const v = views[inp.hrid];
         const levels = v.asks.map((o) => ({ price: o.price, qty: o.quantity, cash: true }));
-        const owned = inventory[inp.hrid] || 0;
-        if (owned > 0 && v.centre > 0) levels.push({ price: v.centre, qty: owned, cash: false });
+        for (const l of stockLevels(inventory[inp.hrid] || 0, lots[inp.hrid], v.centre)) levels.push({ ...l, cash: false });
         levels.sort((a, b) => a.price - b.price);
         return { amount: inp.amount, levels, i: 0 };
     });
@@ -297,7 +372,7 @@ function walk(shape, views, inventory, coins = Infinity) {
 /**
  * Evaluate every watched craft and build the check list.
  * ctx: {clientData, watched:[hrid], live:{hrid:book}, snapshot:{marketData, timestamp}|null,
- *       centres:{hrid:number}, inventory:{hrid:count}, artisan:{actionType:number},
+ *       centres:{hrid:number}, inventory:{hrid:count}, lots:{hrid:[{price,qty}]}, artisan:{actionType:number},
  *       xpMult:{actionType:number} (1 + wisdom), vol:{hrid:{a,b}} (24 h relative range), now}
  */
 function evaluate(ctx) {
@@ -333,7 +408,7 @@ function evaluate(ctx) {
         const items = [shape.product, ...shape.inputs.map((i) => i.hrid)].filter(tradable);
         const views = {};
         for (const h of items) views[h] = view(h);
-        const bc = bestCase(shape, views, ctx.inventory);
+        const bc = bestCase(shape, views, ctx.inventory, ctx.lots);
         const allLive = items.every((h) => views[h].src === 'live');
         const allFresh = allLive && items.every((h) => now - views[h].t < CW.FRESH_MS);
         const oldest = Math.min(...items.map((h) => views[h].t || 0));
@@ -351,7 +426,7 @@ function evaluate(ctx) {
         const xp = baseXp * ((ctx.xpMult && ctx.xpMult[recipe.type]) || 1);
         const perCraft = bc.margin != null ? bc.income - bc.cost : null;
         const priceXp = perCraft != null && isFinite(perCraft) && perCraft < 0 && xp > 0 ? -perCraft / xp : null;
-        const result = allLive && inRange ? walk(shape, views, ctx.inventory, coins) : null;
+        const result = allLive && inRange ? walk(shape, views, ctx.inventory, coins, ctx.lots) : null;
         crafts.push({
             product: productHrid, action: recipe.hrid, type: recipe.type, xp: recipe.experienceGain && recipe.experienceGain.value,
             shape, items, margin: bc.margin, perCraft, xp, priceXp, reason: bc.reason, shares: bc.shares, cost: bc.cost,
@@ -382,7 +457,7 @@ function evaluate(ctx) {
 
 // Tests (node) import the pure part and stop here.
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { CW, DEFAULT_WATCH, findRecipe, drinkConcentration, artisanBonus, craftShape, itemView, bestCase, walk, evaluate };
+    module.exports = { CW, DEFAULT_WATCH, findRecipe, drinkConcentration, artisanBonus, craftShape, itemView, bestCase, walk, evaluate, stockLevels, consumeLots, walkAsks, listingLots };
 } else {
     main();
 }
@@ -401,6 +476,10 @@ function main() {
         drinkSlots: {},
         watched: [],
         live: {},
+        prevLive: {}, // the book before the current one, per item
+        lots: {}, // hrid -> [{price, qty}] bought
+        orders: {}, // buy listing id -> claimed units already recorded
+        change: null, // coins spent / items gained by the latest item update
         snapshot: null,
         snapshotFetchedAt: 0,
         dash: GM_getValue('cw_dash', null), // {fetchedAt, latestTs, centres}
@@ -413,6 +492,14 @@ function main() {
     function loadCharacterState() {
         S.watched = GM_getValue(key('watched'), []);
         S.live = GM_getValue(key('live'), {});
+        S.lots = GM_getValue(key('lots'), {});
+        S.orders = GM_getValue(key('orders'), {});
+        S.prevLive = {};
+        S.change = null;
+    }
+    function savePurchases() {
+        GM_setValue(key('lots'), S.lots);
+        GM_setValue(key('orders'), S.orders);
     }
     function saveWatched() { GM_setValue(key('watched'), S.watched); }
     function saveLive() {
@@ -459,6 +546,54 @@ function main() {
         }
         return inv;
     }
+    // ---------- purchase record ----------
+    function setLots(hrid, lots) {
+        if (lots.length) S.lots[hrid] = lots;
+        else delete S.lots[hrid];
+    }
+    /** Lots can never cover more units than are owned (changes made while the script was not running). */
+    function capLots() {
+        const inv = inventory();
+        for (const [h, lots] of Object.entries(S.lots)) {
+            const extra = lots.reduce((sum, l) => sum + l.qty, 0) - (inv[h] || 0);
+            if (extra > 0) setLots(h, consumeLots(lots, extra));
+        }
+        savePurchases();
+    }
+    function updateItems(list) {
+        if (!list || !list.length) return;
+        const before = inventory();
+        applyItems(list, false);
+        const after = inventory();
+        const gained = {};
+        for (const h of new Set([...Object.keys(before), ...Object.keys(after)])) {
+            const d = (after[h] || 0) - (before[h] || 0);
+            if (d > 0) gained[h] = d;
+            else if (d < 0 && S.lots[h]) { setLots(h, consumeLots(S.lots[h], -d)); savePurchases(); }
+        }
+        const spent = (before[CW.COIN] || 0) - (after[CW.COIN] || 0);
+        if (spent > 0) S.change = { t: Date.now(), spent, gained };
+    }
+    function recordListings(listings) {
+        for (const l of listings || []) {
+            if (!l || l.isSell) continue;
+            const h = l.itemHrid;
+            const change = S.change && Date.now() - S.change.t < 2000 ? S.change : null;
+            const books = [S.live[h], S.prevLive[h]].map((b) => (b ? b.asks : []));
+            const r = listingLots(l, S.orders[l.id], change, books);
+            S.orders[l.id] = r.claimed;
+            if (!r.lots.length) continue;
+            S.lots[h] = [...(S.lots[h] || []), ...r.lots];
+            S.change = null;
+            // The matched book still holds the bought units: take them out until a newer book arrives
+            if (r.book === 0 && S.live[h]) {
+                S.live[h].asks = consumeLots(S.live[h].asks.map((o) => ({ price: o.price, qty: o.quantity })), r.lots.reduce((sum, x) => sum + x.qty, 0))
+                    .map((o) => ({ price: o.price, quantity: o.qty }));
+                saveLive();
+            }
+        }
+        savePurchases();
+    }
     // The game's own final buff list per skill (what its crafting page uses for XP); read only
     function gameSkillBuffs() {
         const g = gameComponent();
@@ -488,7 +623,7 @@ function main() {
     }
 
     // ---------- WebSocket listener (read only) ----------
-    const WANTED = /"type":"(init_character_data|init_client_data|items_updated|action_completed|market_item_order_books_updated|action_type_consumable_slots_updated)"/;
+    const WANTED = /"type":"(init_character_data|init_client_data|items_updated|action_completed|market_item_order_books_updated|market_listings_updated|action_type_consumable_slots_updated)"/;
     function onMessage(raw) {
         if (typeof raw !== 'string' || !WANTED.test(raw.slice(0, 200))) return;
         let m;
@@ -501,6 +636,9 @@ function main() {
                 S.characterId = (m.character && m.character.id) || 'default';
                 loadCharacterState();
                 applyItems(m.characterItems, true);
+                capLots();
+                for (const l of m.myMarketListings || []) if (l && !l.isSell) S.orders[l.id] = claimedCount(l);
+                savePurchases();
                 S.drinkSlots = m.actionTypeDrinkSlotsMap || {};
                 break;
             case 'action_type_consumable_slots_updated':
@@ -508,12 +646,17 @@ function main() {
                 break;
             case 'items_updated':
             case 'action_completed':
-                if (Array.isArray(m.endCharacterItems)) applyItems(m.endCharacterItems, false);
+                updateItems(m.endCharacterItems);
+                break;
+            case 'market_listings_updated':
+                updateItems(m.endCharacterItems);
+                if (S.characterId) recordListings(m.endMarketListings);
                 break;
             case 'market_item_order_books_updated': {
                 const ob = m.marketItemOrderBooks;
                 const book = ob && ob.orderBooks && ob.orderBooks[0];
                 if (!ob || !book || !S.characterId) break;
+                if (S.live[ob.itemHrid]) S.prevLive[ob.itemHrid] = S.live[ob.itemHrid];
                 S.live[ob.itemHrid] = {
                     t: Date.now(),
                     asks: (book.asks || []).map((o) => ({ price: o.price, quantity: o.quantity })),
@@ -837,7 +980,7 @@ function main() {
         const xpMult = xpMultBySkill();
         const res = evaluate({
             clientData: cd, watched: S.watched, live: S.live, snapshot: S.snapshot,
-            centres: (S.dash && S.dash.centres) || {}, vol: (S.dash && S.dash.vol) || {}, inventory: inventory(), artisan, xpMult, now,
+            centres: (S.dash && S.dash.centres) || {}, vol: (S.dash && S.dash.vol) || {}, inventory: inventory(), lots: S.lots, artisan, xpMult, now,
         });
 
         // Only problems are shown: missing hourly prices or range centres
