@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.16.0
+// @version      0.17.0
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -56,34 +56,38 @@ const CW = {
 };
 
 // Default watch list (fixed, agreed 2026-12-11): every Cheesesmithing, Crafting and Tailoring recipe giving at least
-// 240,000 base XP per hour (base XP / base time), from game data v1.20260927.0. 244 products.
+// 240,000 base XP per hour (base XP / base time), from game data v1.20261223.0. 274 products.
 const DEFAULT_WATCH = [
     'acrobatic_hood', 'acrobatic_hood_refined', 'advanced_alchemy_charm', 'advanced_attack_charm',
     'advanced_brewing_charm', 'advanced_cheesesmithing_charm', 'advanced_cooking_charm', 'advanced_crafting_charm',
     'advanced_defense_charm', 'advanced_enhancing_charm', 'advanced_foraging_charm', 'advanced_intelligence_charm',
     'advanced_magic_charm', 'advanced_melee_charm', 'advanced_milking_charm', 'advanced_ranged_charm',
-    'advanced_stamina_charm', 'advanced_tailoring_charm', 'advanced_woodcutting_charm', 'alchemists_bottoms',
-    'alchemists_top', 'anchorbound_plate_body', 'anchorbound_plate_body_refined', 'anchorbound_plate_legs',
-    'anchorbound_plate_legs_refined', 'artificer_cape_refined', 'bishops_codex', 'bishops_codex_refined',
-    'black_bear_shoes', 'blazing_trident', 'blazing_trident_refined', 'blooming_trident',
-    'blooming_trident_refined', 'brewers_bottoms', 'brewers_top', 'celestial_alembic', 'celestial_brush',
-    'celestial_chisel', 'celestial_enhancer', 'celestial_hammer', 'celestial_hatchet', 'celestial_needle',
-    'celestial_pot', 'celestial_shears', 'celestial_spatula', 'centaur_boots', 'chance_cape_refined',
-    'chaotic_flail', 'chaotic_flail_refined', 'cheesemakers_bottoms', 'cheesemakers_top', 'chefs_bottoms',
-    'chefs_top', 'chimerical_chest_key', 'chimerical_quiver_refined', 'chrono_gloves', 'collectors_boots',
-    'colossus_plate_body', 'colossus_plate_legs', 'corsair_helmet', 'corsair_helmet_refined', 'crafters_bottoms',
-    'crafters_top', 'crushed_philosophers_stone', 'crushed_sunstone', 'culinary_cape_refined', 'cursed_bow',
-    'cursed_bow_refined', 'dairyhands_bottoms', 'dairyhands_top', 'demonic_plate_body', 'demonic_plate_legs',
-    'dodocamel_gauntlets', 'dodocamel_gauntlets_refined', 'earrings_of_armor', 'earrings_of_critical_strike',
-    'earrings_of_rare_find', 'earrings_of_regeneration', 'earrings_of_resistance', 'enchanted_chest_key',
-    'enchanted_cloak_refined', 'enchanted_gloves', 'enhancers_bottoms', 'enhancers_top', 'expert_alchemy_charm',
-    'expert_attack_charm', 'expert_brewing_charm', 'expert_cheesesmithing_charm', 'expert_cooking_charm',
-    'expert_crafting_charm', 'expert_defense_charm', 'expert_enhancing_charm', 'expert_foraging_charm',
-    'expert_intelligence_charm', 'expert_magic_charm', 'expert_melee_charm', 'expert_milking_charm',
-    'expert_ranged_charm', 'expert_stamina_charm', 'expert_tailoring_charm', 'expert_woodcutting_charm',
-    'eye_watch', 'fighter_necklace', 'flaming_robe_bottoms', 'flaming_robe_top', 'fluffy_red_hat',
-    'foragers_bottoms', 'foragers_top', 'frost_staff', 'furious_spear', 'furious_spear_refined',
-    'gatherer_cape_refined', 'giant_pouch', 'gluttonous_pouch', 'grandmaster_alchemy_charm',
+    'advanced_stamina_charm', 'advanced_tailoring_charm', 'advanced_talisman_core', 'advanced_woodcutting_charm',
+    'alchemists_bottoms', 'alchemists_top', 'anchorbound_plate_body', 'anchorbound_plate_body_refined',
+    'anchorbound_plate_legs', 'anchorbound_plate_legs_refined', 'artificer_cape_refined', 'attunement_orb',
+    'basic_talisman_core', 'binding_orb', 'bishops_codex', 'bishops_codex_refined', 'black_bear_shoes',
+    'blazing_trident', 'blazing_trident_refined', 'blooming_trident', 'blooming_trident_refined', 'brewers_bottoms',
+    'brewers_top', 'celestial_alembic', 'celestial_brush', 'celestial_chisel', 'celestial_enhancer',
+    'celestial_hammer', 'celestial_hatchet', 'celestial_needle', 'celestial_pot', 'celestial_shears',
+    'celestial_spatula', 'centaur_boots', 'chance_cape_refined', 'chaotic_flail', 'chaotic_flail_refined',
+    'cheesemakers_bottoms', 'cheesemakers_top', 'chefs_bottoms', 'chefs_top', 'chimerical_chest_key',
+    'chimerical_quiver_refined', 'chrono_gloves', 'collectors_boots', 'colossus_plate_body', 'colossus_plate_legs',
+    'constellation_chest_key', 'constellation_entry_key', 'corsair_helmet', 'corsair_helmet_refined',
+    'crafters_bottoms', 'crafters_top', 'crushed_philosophers_stone', 'crushed_sunstone', 'culinary_cape_refined',
+    'cursed_bow', 'cursed_bow_refined', 'dairyhands_bottoms', 'dairyhands_top', 'demonic_plate_body',
+    'demonic_plate_legs', 'dodocamel_gauntlets', 'dodocamel_gauntlets_refined', 'dragon_belt', 'earrings_of_armor',
+    'earrings_of_critical_strike', 'earrings_of_rare_find', 'earrings_of_regeneration', 'earrings_of_resistance',
+    'enchanted_chest_key', 'enchanted_cloak_refined', 'enchanted_gloves', 'enhancers_bottoms', 'enhancers_top',
+    'exchange_orb', 'expert_alchemy_charm', 'expert_attack_charm', 'expert_brewing_charm',
+    'expert_cheesesmithing_charm', 'expert_cooking_charm', 'expert_crafting_charm', 'expert_defense_charm',
+    'expert_enhancing_charm', 'expert_foraging_charm', 'expert_intelligence_charm', 'expert_magic_charm',
+    'expert_melee_charm', 'expert_milking_charm', 'expert_ranged_charm', 'expert_stamina_charm',
+    'expert_tailoring_charm', 'expert_talisman_core', 'expert_woodcutting_charm', 'explorers_boots',
+    'explorers_boots_refined', 'explorers_gloves', 'explorers_gloves_refined', 'explorers_hat',
+    'explorers_hat_refined', 'explorers_watch', 'explorers_watch_refined', 'eye_watch', 'fighter_necklace',
+    'flaming_robe_bottoms', 'flaming_robe_top', 'fluffy_red_hat', 'focus_orb', 'foragers_bottoms', 'foragers_top',
+    'frost_staff', 'furious_spear', 'furious_spear_refined', 'gatherer_cape_refined', 'gemini_gloves',
+    'gemini_gloves_refined', 'giant_pouch', 'gluttonous_pouch', 'grandmaster_alchemy_charm',
     'grandmaster_attack_charm', 'grandmaster_brewing_charm', 'grandmaster_cheesesmithing_charm',
     'grandmaster_cooking_charm', 'grandmaster_crafting_charm', 'grandmaster_defense_charm',
     'grandmaster_enhancing_charm', 'grandmaster_foraging_charm', 'grandmaster_intelligence_charm',
@@ -100,19 +104,21 @@ const DEFAULT_WATCH = [
     'master_crafting_charm', 'master_defense_charm', 'master_enhancing_charm', 'master_foraging_charm',
     'master_intelligence_charm', 'master_magic_charm', 'master_melee_charm', 'master_milking_charm',
     'master_ranged_charm', 'master_stamina_charm', 'master_tailoring_charm', 'master_woodcutting_charm',
-    'medium_pouch', 'mirror_of_protection', 'necklace_of_efficiency', 'necklace_of_speed', 'necklace_of_wisdom',
+    'medium_pouch', 'mirror_of_protection', 'mutation_orb', 'necklace_of_efficiency', 'necklace_of_speed',
+    'necklace_of_wisdom', 'orions_belt', 'orions_belt_refined', 'orions_shield', 'orions_shield_refined',
     'panda_gloves', 'pathbreaker_boots', 'pathbreaker_boots_refined', 'pathfinder_boots',
     'pathfinder_boots_refined', 'pathseeker_boots', 'pathseeker_boots_refined', 'philosophers_earrings',
     'philosophers_mirror', 'philosophers_necklace', 'philosophers_ring', 'pirate_chest_key', 'polar_bear_shoes',
-    'ranger_necklace', 'red_culinary_hat', 'regal_sword', 'regal_sword_refined', 'revenant_chaps', 'revenant_tunic',
-    'ring_of_armor', 'ring_of_critical_strike', 'ring_of_rare_find', 'ring_of_regeneration', 'ring_of_resistance',
-    'rippling_trident', 'rippling_trident_refined', 'royal_fire_robe_bottoms', 'royal_fire_robe_bottoms_refined',
-    'royal_fire_robe_top', 'royal_fire_robe_top_refined', 'royal_nature_robe_bottoms',
-    'royal_nature_robe_bottoms_refined', 'royal_nature_robe_top', 'royal_nature_robe_top_refined',
-    'royal_water_robe_bottoms', 'royal_water_robe_bottoms_refined', 'royal_water_robe_top',
-    'royal_water_robe_top_refined', 'sighted_bracers', 'sinister_cape_refined', 'sinister_chest_key',
-    'sorcerer_boots', 'soul_hunter_crossbow', 'spiked_bulwark', 'stalactite_spear', 'sundering_crossbow',
-    'sundering_crossbow_refined', 'tailors_bottoms', 'tailors_top', 'treant_shield', 'vampire_fang_dirk',
+    'ranger_necklace', 'red_culinary_hat', 'reforging_orb', 'regal_sword', 'regal_sword_refined', 'reshaping_orb',
+    'revenant_chaps', 'revenant_tunic', 'ring_of_armor', 'ring_of_critical_strike', 'ring_of_rare_find',
+    'ring_of_regeneration', 'ring_of_resistance', 'rippling_trident', 'rippling_trident_refined',
+    'royal_fire_robe_bottoms', 'royal_fire_robe_bottoms_refined', 'royal_fire_robe_top',
+    'royal_fire_robe_top_refined', 'royal_nature_robe_bottoms', 'royal_nature_robe_bottoms_refined',
+    'royal_nature_robe_top', 'royal_nature_robe_top_refined', 'royal_water_robe_bottoms',
+    'royal_water_robe_bottoms_refined', 'royal_water_robe_top', 'royal_water_robe_top_refined', 'sighted_bracers',
+    'sinister_cape_refined', 'sinister_chest_key', 'sorcerer_boots', 'soul_hunter_crossbow', 'spiked_bulwark',
+    'stalactite_spear', 'sundering_crossbow', 'sundering_crossbow_refined', 'tailors_bottoms', 'tailors_top',
+    'talisman_belt', 'taurus_slasher', 'taurus_slasher_refined', 'treant_shield', 'vampire_fang_dirk',
     'vampiric_bow', 'vision_helmet', 'vision_shield', 'watchful_relic', 'werewolf_slasher', 'wizard_necklace'
 ].map((slug) => '/items/' + slug);
 
