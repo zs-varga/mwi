@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.17.0
+// @version      0.19.0
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -302,6 +302,39 @@ function bestCase(shape, views, inventory, lots = {}) {
 }
 
 /**
+ * Exact result of one whole craft from the live books: inputs from own stock and asks, cheapest first,
+ * product sold into the bids. Returns {profit, cost}, or null when the visible quantities do not cover it.
+ */
+function oneCraft(shape, views, inventory, lots = {}) {
+    const take = (levels, n) => {
+        let coins = 0;
+        for (const l of levels) {
+            const used = Math.min(l.qty, n);
+            coins += used * l.price;
+            n -= used;
+            if (n <= 1e-9) return coins;
+        }
+        return null;
+    };
+    let cost = 0;
+    for (const inp of shape.inputs) {
+        if (inp.hrid === CW.COIN) {
+            cost += inp.amount;
+            continue;
+        }
+        const v = views[inp.hrid] || {}; // untradable: only own stock can supply it
+        const levels = (v.asks || []).map((o) => ({ price: o.price, qty: o.quantity }));
+        levels.push(...stockLevels(inventory[inp.hrid] || 0, lots[inp.hrid], v.centre));
+        levels.sort((a, b) => a.price - b.price);
+        const paid = take(levels, inp.amount);
+        if (paid == null) return null;
+        cost += paid;
+    }
+    const income = take(views[shape.product].bids.map((o) => ({ price: o.price, qty: o.quantity })), shape.outCount);
+    return income == null ? null : { profit: income * (1 - CW.TAX) - cost, cost };
+}
+
+/**
  * Walk the live books: craft as many as possible while the cumulative profit stays >= 0.
  * Requires live views (asks / bids arrays) for every tradeable item of the craft.
  * Returns {bestCrafts, bestProfit, bestCapped, crafts, profit, capped, affordable}:
@@ -312,8 +345,8 @@ function walk(shape, views, inventory, coins = Infinity, lots = {}) {
     // Supply per input: live asks plus own stock (paid price or centre), cheapest first
     const supplies = shape.inputs.map((inp) => {
         if (inp.hrid === CW.COIN) return { amount: inp.amount, levels: [{ price: 1, qty: Infinity, cash: true }] };
-        const v = views[inp.hrid];
-        const levels = v.asks.map((o) => ({ price: o.price, qty: o.quantity, cash: true }));
+        const v = views[inp.hrid] || {};
+        const levels = (v.asks || []).map((o) => ({ price: o.price, qty: o.quantity, cash: true }));
         for (const l of stockLevels(inventory[inp.hrid] || 0, lots[inp.hrid], v.centre)) levels.push({ ...l, cash: false });
         levels.sort((a, b) => a.price - b.price);
         return { amount: inp.amount, levels, i: 0 };
@@ -375,6 +408,220 @@ function walk(shape, views, inventory, coins = Infinity, lots = {}) {
     return done(true);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Multi-step plans: an ingredient that is itself a listed craft can be made instead of bought
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * The craft of a product with every ingredient that may be made, at any depth.
+ * Returns {root: {recipe, shape}, subs: {hrid: {recipe, shape}}} or null without a recipe.
+ */
+function craftTree(clientData, productHrid, expandable, artisan = {}) {
+    const node = (hrid) => {
+        const recipe = findRecipe(clientData, hrid);
+        return recipe ? { recipe, shape: craftShape(recipe, artisan[recipe.type] || 0) } : null;
+    };
+    const root = node(productHrid);
+    if (!root) return null;
+    const subs = {};
+    const visit = (n) => {
+        for (const inp of n.shape.inputs) {
+            if (subs[inp.hrid] || inp.hrid === productHrid || !expandable.has(inp.hrid)) continue;
+            const sub = node(inp.hrid);
+            if (!sub) continue;
+            subs[inp.hrid] = sub;
+            visit(sub);
+        }
+    };
+    visit(root);
+    return { root, subs };
+}
+
+/**
+ * Craft the product one at a time from the live books.
+ * make: hrids made from their own recipe once own stock is used up
+ * mix: each such ingredient is bought, taken from stock or made, whichever is cheapest
+ * Returns {one, result, made}: one = {profit, cost, xp} of a single craft, result as walk() returns it,
+ * made = {hrid: units made} for the number of crafts of the plan.
+ */
+function simulate(tree, views, inventory, lots, make, mix, coins, xpMult = {}) {
+    const MAX_CRAFTS = 2000;
+    const EPS = 1e-9;
+    let st = { levels: {}, cash: 0, cost: 0, xp: 0, made: {} };
+    const clone = (o) => ({
+        ...o,
+        made: { ...o.made },
+        levels: Object.fromEntries(Object.entries(o.levels).map(([h, l]) => [h, l.map((x) => ({ ...x }))])),
+    });
+    const levelsOf = (hrid) => {
+        if (!st.levels[hrid]) {
+            const v = views[hrid] || {};
+            const market = !make.has(hrid) || mix;
+            const list = market ? (v.asks || []).map((o) => ({ price: o.price, qty: o.quantity, cash: true })) : [];
+            for (const l of stockLevels(inventory[hrid] || 0, lots[hrid], v.centre)) list.push({ ...l, cash: false });
+            st.levels[hrid] = list.sort((a, b) => a.price - b.price);
+        }
+        return st.levels[hrid];
+    };
+    const pay = (price, qty, cash) => {
+        st.cost += price * qty;
+        if (cash) st.cash += price * qty;
+    };
+    const runs = (node, n) => {
+        for (const inp of node.shape.inputs) if (!acquire(inp.hrid, n * inp.amount)) return false;
+        st.xp += n * ((node.recipe.experienceGain && node.recipe.experienceGain.value) || 0) * (xpMult[node.recipe.type] || 1);
+        return true;
+    };
+    const produce = (hrid, qty) => {
+        st.made[hrid] = (st.made[hrid] || 0) + qty;
+        return runs(tree.subs[hrid], qty / tree.subs[hrid].shape.outCount);
+    };
+    function acquire(hrid, need) {
+        if (hrid === CW.COIN) {
+            pay(1, need, true);
+            return true;
+        }
+        let left = need;
+        for (let guard = 0; left > EPS && guard < 1000; guard++) {
+            const lvl = levelsOf(hrid).find((l) => l.qty > EPS);
+            const qty = lvl ? Math.min(left, lvl.qty) : left;
+            if (make.has(hrid) && (mix || !lvl)) {
+                const before = st;
+                st = clone(before);
+                const ok = produce(hrid, qty);
+                if (ok && (!lvl || st.cost - before.cost < lvl.price * qty)) {
+                    left -= qty;
+                    continue;
+                }
+                st = before;
+            }
+            if (!lvl) return false;
+            const l = levelsOf(hrid).find((x) => x.qty > EPS);
+            l.qty -= qty;
+            pay(l.price, qty, l.cash);
+            left -= qty;
+        }
+        return left <= EPS;
+    }
+
+    const bids = ((views[tree.root.shape.product] || {}).bids || []).map((o) => ({ price: o.price, qty: o.quantity }));
+    const sell = (n) => {
+        let income = 0;
+        for (const b of bids) {
+            const used = Math.min(b.qty, n);
+            b.qty -= used;
+            n -= used;
+            income += used * b.price;
+            if (n <= EPS) return income;
+        }
+        return null;
+    };
+
+    let one = null;
+    let profit = 0;
+    let n = 0;
+    let capped = false;
+    let best = { n: 0, profit: 0, made: {} };
+    let last = { n: 0, profit: 0, made: {} };
+    let affordable = Infinity;
+    let afford = { n: 0, made: {} }; // the largest non-losing amount the coins cover
+    for (;;) {
+        if (n >= MAX_CRAFTS) { capped = true; break; }
+        const costBefore = st.cost;
+        const xpBefore = st.xp;
+        const ok = runs(tree.root, 1);
+        const income = ok ? sell(tree.root.shape.outCount) : null;
+        if (income == null) { capped = true; break; }
+        const gain = income * (1 - CW.TAX) - (st.cost - costBefore);
+        if (n === 0) one = { profit: gain, cost: st.cost - costBefore, xp: st.xp - xpBefore, made: { ...st.made } };
+        profit += gain;
+        n++;
+        if (st.cash > coins && affordable === Infinity) affordable = n - 1;
+        if (profit >= 0) {
+            last = { n, profit, made: { ...st.made } };
+            if (affordable === Infinity) afford = last;
+            if (gain >= 0) best = last;
+        } else if (gain < 0) break;
+    }
+    // "At least": the visible book ran out while the figure was still growing
+    const result = {
+        bestCrafts: best.n, bestProfit: best.profit, bestCapped: capped && best.n === n && n > 0,
+        crafts: last.n, profit: last.profit, capped: capped && last.n === n && n > 0, affordable,
+    };
+    const made = afford.n > 0 ? afford.made : one ? one.made : {};
+    return { one, result, made, planCrafts: afford.n > 0 ? afford.n : 1 };
+}
+
+/**
+ * The one route to show: the highest total profit if any route earns, otherwise the cheapest XP.
+ * Returns the simulate() result plus steps [{hrid, action, count}] (deepest first, the product last).
+ */
+function planCraft(tree, views, inventory, lots = {}, coins = Infinity, xpMult = {}) {
+    const ids = Object.keys(tree.subs);
+    const sets = ids.length <= 8
+        ? Array.from({ length: 1 << ids.length }, (_, m) => ids.filter((h, i) => m & (1 << i)))
+        : [[], ids];
+    const routes = [{ make: ids, mix: true }, ...sets.map((make) => ({ make, mix: false }))];
+    let earning = null;
+    let cheapest = null;
+    for (const r of routes) {
+        const sim = simulate(tree, views, inventory, lots, new Set(r.make), r.mix, coins, xpMult);
+        if (!sim.one) continue;
+        if (sim.result.bestProfit > 0 && (!earning || sim.result.bestProfit > earning.result.bestProfit)) earning = sim;
+        // Coins lost per XP; a route that loses nothing on one craft beats any that does
+        sim.price = sim.one.profit >= 0 ? -sim.one.profit : sim.one.xp > 0 ? -sim.one.profit / sim.one.xp : Infinity;
+        if (!cheapest || sim.price < cheapest.price) cheapest = sim;
+    }
+    const chosen = earning || cheapest;
+    if (!chosen) return null;
+    const order = [];
+    const seen = new Set();
+    const visit = (node) => {
+        for (const inp of node.shape.inputs) {
+            if (!tree.subs[inp.hrid] || seen.has(inp.hrid)) continue;
+            seen.add(inp.hrid);
+            visit(tree.subs[inp.hrid]);
+            order.push(inp.hrid);
+        }
+    };
+    visit(tree.root);
+    const step = (hrid, node, units) => ({ hrid, action: node.recipe.hrid, count: Math.ceil(units / node.shape.outCount - 1e-6) });
+    const steps = order.filter((h) => chosen.made[h] > 1e-6).map((h) => step(h, tree.subs[h], chosen.made[h]));
+    if (steps.length) {
+        const root = tree.root.shape;
+        steps.push(step(root.product, tree.root, chosen.planCrafts * root.outCount));
+    }
+    return { ...chosen, steps };
+}
+
+/**
+ * Cost per unit of a product just crafted, from what the craft used up.
+ * before / after: inventory counts around one item update. Returns {qty, price} or null when unknown.
+ */
+function craftedLot(recipe, before, after, lots, centreOf) {
+    const out = recipe && recipe.outputItems && recipe.outputItems[0];
+    if (!out) return null;
+    const qty = (after[out.itemHrid] || 0) - (before[out.itemHrid] || 0);
+    if (qty <= 0) return null;
+    const used = [...(recipe.inputItems || []).map((i) => i.itemHrid), recipe.upgradeItemHrid].filter(Boolean);
+    let cost = 0;
+    let found = false;
+    for (const h of new Set(used)) {
+        const n = (before[h] || 0) - (after[h] || 0);
+        if (n <= 0) continue;
+        found = true;
+        if (h === CW.COIN) { cost += n; continue; }
+        let left = n;
+        for (const l of stockLevels(before[h], lots[h], centreOf(h))) {
+            const take = Math.min(l.qty, left);
+            cost += take * l.price;
+            left -= take;
+        }
+        if (left > 1e-9) return null;
+    }
+    return found ? { qty, price: cost / qty } : null;
+}
+
 /**
  * Evaluate every watched craft and build the check list.
  * ctx: {clientData, watched:[hrid], live:{hrid:book}, snapshot:{marketData, timestamp}|null,
@@ -404,6 +651,7 @@ function evaluate(ctx) {
     const drift = (vol, ageMs) => vol * Math.sqrt(Math.max(ageMs, 0) / CW.DAY_MS);
 
     const crafts = [];
+    const expandable = new Set([...DEFAULT_WATCH, ...ctx.watched]);
     for (const productHrid of ctx.watched) {
         const recipe = findRecipe(clientData, productHrid);
         if (!recipe) {
@@ -411,10 +659,27 @@ function evaluate(ctx) {
             continue;
         }
         const shape = craftShape(recipe, ctx.artisan[recipe.type] || 0);
-        const items = [shape.product, ...shape.inputs.map((i) => i.hrid)].filter(tradable);
+        const tree = craftTree(clientData, productHrid, expandable, ctx.artisan);
+        const multi = Object.keys(tree.subs).length > 0;
+        const nodes = [tree.root, ...Object.values(tree.subs)];
+        const items = [...new Set([shape.product, ...nodes.flatMap((n) => n.shape.inputs.map((i) => i.hrid))])].filter(tradable);
         const views = {};
         for (const h of items) views[h] = view(h);
-        const bc = bestCase(shape, views, ctx.inventory, ctx.lots);
+        // Rough figures for the check list: each ingredient at the cheaper of buying and making it
+        const est = {};
+        const estimate = (node) => bestCase(node.shape, estViews(node), ctx.inventory, ctx.lots);
+        const estViews = (node) => {
+            const out = { ...views };
+            for (const inp of node.shape.inputs) {
+                const sub = tree.subs[inp.hrid];
+                if (!sub) continue;
+                if (!(inp.hrid in est)) est[inp.hrid] = estimate(sub).cost / sub.shape.outCount;
+                const v = views[inp.hrid] || {};
+                if (est[inp.hrid] < (v.bestAsk != null ? v.bestAsk : Infinity)) out[inp.hrid] = { ...v, bestAsk: est[inp.hrid] };
+            }
+            return out;
+        };
+        const bc = estimate(tree.root);
         const allLive = items.every((h) => views[h].src === 'live');
         const allFresh = allLive && items.every((h) => now - views[h].t < CW.FRESH_MS);
         const oldest = Math.min(...items.map((h) => views[h].t || 0));
@@ -430,12 +695,17 @@ function evaluate(ctx) {
         const coins = ctx.inventory[CW.COIN] != null ? ctx.inventory[CW.COIN] : Infinity;
         const baseXp = (recipe.experienceGain && recipe.experienceGain.value) || 0;
         const xp = baseXp * ((ctx.xpMult && ctx.xpMult[recipe.type]) || 1);
-        const perCraft = bc.margin != null ? bc.income - bc.cost : null;
-        const priceXp = perCraft != null && isFinite(perCraft) && perCraft < 0 && xp > 0 ? -perCraft / xp : null;
-        const result = allLive && inRange ? walk(shape, views, ctx.inventory, coins, ctx.lots) : null;
+        // Shown only when every item of the craft has been opened; bc above is just the estimate for the check list
+        let result = allLive && inRange && !multi ? walk(shape, views, ctx.inventory, coins, ctx.lots) : null;
+        const plan = allLive && multi ? planCraft(tree, views, ctx.inventory, ctx.lots, coins, ctx.xpMult) : null;
+        const one = plan ? plan.one : allLive && !multi ? oneCraft(shape, views, ctx.inventory, ctx.lots) : null;
+        if (plan && inRange) result = plan.result;
+        const craftXp = plan ? plan.one.xp : xp;
+        const priceXp = one && one.profit < 0 && craftXp > 0 ? -one.profit / craftXp : null;
+        const steps = plan ? plan.steps : [];
         crafts.push({
-            product: productHrid, action: recipe.hrid, type: recipe.type, xp: recipe.experienceGain && recipe.experienceGain.value,
-            shape, items, margin: bc.margin, perCraft, xp, priceXp, reason: bc.reason, shares: bc.shares, cost: bc.cost,
+            product: productHrid, action: recipe.hrid, type: recipe.type,
+            shape, items, margin: bc.margin, one, xp: craftXp, steps, priceXp, reason: bc.reason, shares: bc.shares, cost: bc.cost,
             inRange, reach, allLive, allFresh, oldest, result,
         });
     }
@@ -463,7 +733,7 @@ function evaluate(ctx) {
 
 // Tests (node) import the pure part and stop here.
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { CW, DEFAULT_WATCH, findRecipe, drinkConcentration, artisanBonus, craftShape, itemView, bestCase, walk, evaluate, stockLevels, consumeLots, walkAsks, listingLots };
+    module.exports = { CW, DEFAULT_WATCH, findRecipe, drinkConcentration, artisanBonus, craftShape, itemView, bestCase, walk, oneCraft, craftTree, simulate, planCraft, craftedLot, evaluate, stockLevels, consumeLots, walkAsks, listingLots };
 } else {
     main();
 }
@@ -477,6 +747,7 @@ function main() {
 
     const S = {
         clientData: null,
+        expanded: new Set(), // multi-step rows showing their steps
         characterId: null,
         items: new Map(), // identity -> {itemHrid, itemLocationHrid, enhancementLevel, count}
         drinkSlots: {},
@@ -566,19 +837,33 @@ function main() {
         }
         savePurchases();
     }
-    function updateItems(list) {
+    function updateItems(list, actionHrid) {
         if (!list || !list.length) return;
         const before = inventory();
         applyItems(list, false);
         const after = inventory();
+        const recipe = actionHrid && S.clientData && S.clientData.actionDetailMap[actionHrid];
+        // Worked out before the materials' lots are consumed below
+        const made = recipe && craftedLot(recipe, before, after, S.lots, centreOf);
         const gained = {};
         for (const h of new Set([...Object.keys(before), ...Object.keys(after)])) {
             const d = (after[h] || 0) - (before[h] || 0);
             if (d > 0) gained[h] = d;
             else if (d < 0 && S.lots[h]) { setLots(h, consumeLots(S.lots[h], -d)); savePurchases(); }
         }
+        if (made) {
+            const h = recipe.outputItems[0].itemHrid;
+            setLots(h, [...(S.lots[h] || []), { price: made.price, qty: made.qty }]);
+            savePurchases();
+        }
         const spent = (before[CW.COIN] || 0) - (after[CW.COIN] || 0);
         if (spent > 0) S.change = { t: Date.now(), spent, gained };
+    }
+    /** Middle of an item's tradeable range, for materials without a recorded cost. */
+    function centreOf(hrid) {
+        const b = S.live[hrid];
+        if (b && b.bandMin > 0 && b.bandMax > 0) return (b.bandMin + b.bandMax) / 2;
+        return (S.dash && S.dash.centres && S.dash.centres[hrid]) || null;
     }
     function recordListings(listings) {
         for (const l of listings || []) {
@@ -651,8 +936,10 @@ function main() {
                 if (m.actionTypeDrinkSlotsMap) S.drinkSlots = m.actionTypeDrinkSlotsMap;
                 break;
             case 'items_updated':
-            case 'action_completed':
                 updateItems(m.endCharacterItems);
+                break;
+            case 'action_completed':
+                updateItems(m.endCharacterItems, m.endCharacterAction && m.endCharacterAction.actionHrid);
                 break;
             case 'market_listings_updated':
                 updateItems(m.endCharacterItems);
@@ -839,6 +1126,7 @@ function main() {
         .cw-out > td:first-child { opacity: 0.6; }
         .cw-link { cursor: pointer; }
         .cw-link:hover { text-decoration: underline; }
+        .cw-table .cw-step td { text-align: left; padding-left: 28px; opacity: 0.85; }
     `);
 
     // ---------- marketplace tab ----------
@@ -1009,10 +1297,13 @@ function main() {
                 + `${icon(c.hrid)}<span>Check ${esc(itemName(c.hrid))}</span><span class="cw-age">${fmtAge(c.age)}</span></div>`;
         }
 
-        // All watched crafts, best margin first (crafts that cannot be calculated last)
-        const crafts = [...res.crafts].sort((a, b) => (b.margin != null ? b.margin : -Infinity) - (a.margin != null ? a.margin : -Infinity));
+        // All watched crafts: those with an exact one-craft margin first, best first; then by the estimate
+        const exact = (c) => (c.one && c.one.cost > 0 ? c.one.profit / c.one.cost : null);
+        const estimate = (c) => (c.margin != null ? c.margin : -Number.MAX_VALUE);
+        const crafts = [...res.crafts].sort((a, b) => (exact(b) != null) - (exact(a) != null)
+            || (exact(a) != null ? exact(b) - exact(a) : estimate(b) - estimate(a)));
         html += '<table class="cw-table"><tr><th>Craft</th>'
-            + '<th title="One item at the best prices: amount (profit)">Single</th>'
+            + '<th title="One craft from the actual quantities: amount (profit). Empty until all items are opened">Single</th>'
             + '<th title="Coins lost per XP gained, for one item (only when it loses money)">Price / XP</th>'
             + '<th title="Amount with the highest total profit: amount (total profit)">Optimal</th>'
             + '<th title="Largest amount while the total profit stays at zero or above: amount (total profit)">Max amount</th>'
@@ -1033,20 +1324,35 @@ function main() {
                 const step = `<td class="${limited ? 'cw-warn' : ''}" title="${limited ? 'Limited by your coins' : 'Your coins cover the max amount'}">${fmt(stepN)}</td>`;
                 cells = optimal + max + step;
             }
-            const singleClass = c.margin == null ? '' : c.margin >= 0 ? 'cw-good' : c.inRange ? '' : 'cw-muted';
-            const single = c.perCraft != null && isFinite(c.perCraft) ? `x1 (${coins(c.perCraft)})` : '-';
+            const singleClass = !c.one ? '' : c.one.profit >= 0 ? 'cw-good' : c.inRange ? '' : 'cw-muted';
+            const single = c.one ? `x1 (${coins(c.one.profit)})` : '';
             // Count for the crafting page: the step amount
             const goCount = c.result && c.result.crafts > 0 ? Math.min(c.result.crafts, c.result.affordable) : 0;
             const goTitle = goCount > 0 ? `Open the crafting page with ${goCount} filled in` : 'Open the crafting page';
-            html += `<tr${c.inRange ? '' : ' class="cw-out"'}><td${c.action ? ` class="cw-link" data-action="${esc(c.action)}" data-count="${goCount}" title="${goTitle}"` : ''}>${icon(c.product)}${esc(itemName(c.product))}</td>`
-                + `<td class="${singleClass}" title="${c.margin != null ? pct(c.margin) + ' per item' : ''}">${single}</td>`
-                + `<td title="${c.xp ? fmt(c.xp) + ' XP per item' : ''}">${c.priceXp != null ? c.priceXp.toFixed(2) : ''}</td>${cells}`
+            const multi = c.steps && c.steps.length > 0;
+            const open = multi && S.expanded.has(c.product);
+            const nameAttrs = multi ? ` class="cw-link" data-expand="${esc(c.product)}" title="Show or hide the steps"`
+                : c.action ? ` class="cw-link" data-action="${esc(c.action)}" data-count="${goCount}" title="${goTitle}"` : '';
+            html += `<tr${c.inRange ? '' : ' class="cw-out"'}><td${nameAttrs}>${multi ? (open ? '▾ ' : '▸ ') : ''}${icon(c.product)}${esc(itemName(c.product))}</td>`
+                + `<td class="${singleClass}" title="${exact(c) != null ? pct(exact(c)) + ' per item' : ''}">${single}</td>`
+                + `<td title="${c.xp ? fmt(c.xp) + ' XP per item, all steps' : ''}">${c.priceXp != null ? c.priceXp.toFixed(2) : ''}</td>${cells}`
                 + `<td><span class="cw-x" data-unwatch="${esc(c.product)}" title="Stop watching">✕</span></td></tr>`;
+            if (open) {
+                c.steps.forEach((s, i) => {
+                    html += `<tr class="cw-step"><td class="cw-link" colspan="7" data-action="${esc(s.action)}" data-count="${s.count}" title="Open the crafting page with ${s.count} filled in">`
+                        + `${i + 1}. ${icon(s.hrid)}${esc(itemName(s.hrid))} × ${fmt(s.count)}</td></tr>`;
+                });
+            }
         }
         html += '</table>';
         html += defaultButton();
 
         p.innerHTML = html;
+        p.querySelectorAll('[data-expand]').forEach((td) => td.addEventListener('click', () => {
+            const h = td.dataset.expand;
+            if (!S.expanded.delete(h)) S.expanded.add(h);
+            render();
+        }));
         p.querySelectorAll('[data-action]').forEach((td) => td.addEventListener('click', () => openAction(td.dataset.action, Number(td.dataset.count))));
         p.querySelectorAll('.cw-row[data-hrid]').forEach((r) => r.addEventListener('click', () => openItem(r.dataset.hrid)));
         const addDefault = p.querySelector('.cw-default');
