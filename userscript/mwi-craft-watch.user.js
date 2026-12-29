@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.20.0
+// @version      0.21.0
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -1310,14 +1310,17 @@ function main() {
             + '<th title="Largest amount while the total profit stays at zero or above: amount (total profit)">Max amount</th>'
             + '<th title="Amount your current coins can buy the ingredients for, up to the max">Step amount</th><th></th></tr>';
         const amount = (n, capped) => 'x' + (capped ? '≥' : '') + fmt(n);
-        const outOfReach = (c) => !c.error && c.margin != null && !c.inRange;
+        // Nothing to do there: no bid, an ingredient that cannot be had, out of reach, or too little on sale for one plan
+        const unfillable = (c) => c.inRange && c.allLive && !c.result;
+        const dull = (c) => !c.error && (c.margin == null || !c.inRange || unfillable(c));
         const showAll = GM_getValue('showAll', false);
-        const hidden = crafts.filter(outOfReach).length;
+        const hidden = crafts.filter(dull).length;
         for (const c of crafts) {
-            if (!showAll && outOfReach(c)) continue;
+            if (!showAll && dull(c)) continue;
             let cells;
             if (c.error || c.margin == null) cells = `<td colspan="3" class="cw-muted">${esc(c.error || c.reason)}</td>`;
             else if (!c.inRange) cells = `<td colspan="3" class="cw-muted" title="Likely price move: ±${(CW.REACH_K * c.reach * 100).toFixed(1)}%">out of reach (±${(CW.REACH_K * c.reach * 100).toFixed(1)}%)</td>`;
+            else if (unfillable(c)) cells = '<td colspan="3" class="cw-muted">not enough on sale</td>';
             else if (!c.result) cells = '<td colspan="3" class="cw-muted">open all items</td>';
             else {
                 const r = c.result;
@@ -1350,7 +1353,7 @@ function main() {
             }
         }
         html += '</table>';
-        if (hidden) html += `<div class="cw-row cw-default cw-showall">${showAll ? 'Hide out of reach' : 'Show all'} (${hidden})</div>`;
+        if (hidden) html += `<div class="cw-row cw-default cw-showall">${showAll ? 'Hide uninteresting' : 'Show all'} (${hidden})</div>`;
         html += defaultButton();
 
         p.innerHTML = html;
