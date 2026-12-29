@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.19.0
+// @version      0.20.0
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -1126,6 +1126,7 @@ function main() {
         .cw-out > td:first-child { opacity: 0.6; }
         .cw-link { cursor: pointer; }
         .cw-link:hover { text-decoration: underline; }
+        .cw-arrow { display: inline-block; margin-right: 4px; } /* inline-block: not underlined with the name */
         .cw-table .cw-step td { text-align: left; padding-left: 28px; opacity: 0.85; }
     `);
 
@@ -1309,7 +1310,11 @@ function main() {
             + '<th title="Largest amount while the total profit stays at zero or above: amount (total profit)">Max amount</th>'
             + '<th title="Amount your current coins can buy the ingredients for, up to the max">Step amount</th><th></th></tr>';
         const amount = (n, capped) => 'x' + (capped ? '≥' : '') + fmt(n);
+        const outOfReach = (c) => !c.error && c.margin != null && !c.inRange;
+        const showAll = GM_getValue('showAll', false);
+        const hidden = crafts.filter(outOfReach).length;
         for (const c of crafts) {
+            if (!showAll && outOfReach(c)) continue;
             let cells;
             if (c.error || c.margin == null) cells = `<td colspan="3" class="cw-muted">${esc(c.error || c.reason)}</td>`;
             else if (!c.inRange) cells = `<td colspan="3" class="cw-muted" title="Likely price move: ±${(CW.REACH_K * c.reach * 100).toFixed(1)}%">out of reach (±${(CW.REACH_K * c.reach * 100).toFixed(1)}%)</td>`;
@@ -1333,7 +1338,7 @@ function main() {
             const open = multi && S.expanded.has(c.product);
             const nameAttrs = multi ? ` class="cw-link" data-expand="${esc(c.product)}" title="Show or hide the steps"`
                 : c.action ? ` class="cw-link" data-action="${esc(c.action)}" data-count="${goCount}" title="${goTitle}"` : '';
-            html += `<tr${c.inRange ? '' : ' class="cw-out"'}><td${nameAttrs}>${multi ? (open ? '▾ ' : '▸ ') : ''}${icon(c.product)}${esc(itemName(c.product))}</td>`
+            html += `<tr${c.inRange ? '' : ' class="cw-out"'}><td${nameAttrs}>${multi ? `<span class="cw-arrow">${open ? '▾' : '▸'}</span>` : ''}${icon(c.product)}${esc(itemName(c.product))}</td>`
                 + `<td class="${singleClass}" title="${exact(c) != null ? pct(exact(c)) + ' per item' : ''}">${single}</td>`
                 + `<td title="${c.xp ? fmt(c.xp) + ' XP per item, all steps' : ''}">${c.priceXp != null ? c.priceXp.toFixed(2) : ''}</td>${cells}`
                 + `<td><span class="cw-x" data-unwatch="${esc(c.product)}" title="Stop watching">✕</span></td></tr>`;
@@ -1345,9 +1350,15 @@ function main() {
             }
         }
         html += '</table>';
+        if (hidden) html += `<div class="cw-row cw-default cw-showall">${showAll ? 'Hide out of reach' : 'Show all'} (${hidden})</div>`;
         html += defaultButton();
 
         p.innerHTML = html;
+        const toggle = p.querySelector('.cw-showall');
+        if (toggle) toggle.addEventListener('click', () => {
+            GM_setValue('showAll', !GM_getValue('showAll', false));
+            render();
+        });
         p.querySelectorAll('[data-expand]').forEach((td) => td.addEventListener('click', () => {
             const h = td.dataset.expand;
             if (!S.expanded.delete(h)) S.expanded.add(h);
@@ -1355,7 +1366,7 @@ function main() {
         }));
         p.querySelectorAll('[data-action]').forEach((td) => td.addEventListener('click', () => openAction(td.dataset.action, Number(td.dataset.count))));
         p.querySelectorAll('.cw-row[data-hrid]').forEach((r) => r.addEventListener('click', () => openItem(r.dataset.hrid)));
-        const addDefault = p.querySelector('.cw-default');
+        const addDefault = p.querySelector('.cw-default:not(.cw-showall)');
         if (addDefault) addDefault.addEventListener('click', () => {
             S.watched = [...S.watched, ...missingDefaults()];
             saveWatched();
