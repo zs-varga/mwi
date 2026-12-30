@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.21.0
+// @version      0.22.0
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -595,6 +595,31 @@ function planCraft(tree, views, inventory, lots = {}, coins = Infinity, xpMult =
 }
 
 /**
+ * Coins needed to buy what is missing for some runs of a craft: own stock first, the rest at the best ask
+ * or, where an ingredient may be made, whichever of the two takes fewer coins. An item without a price
+ * counts as nothing (such a craft is hidden for that reason anyway).
+ */
+function cashNeeded(tree, node, views, inventory, runs = 1) {
+    let cash = 0;
+    for (const inp of node.shape.inputs) {
+        const need = runs * inp.amount;
+        if (inp.hrid === CW.COIN) {
+            cash += need;
+            continue;
+        }
+        const missing = need - (inventory[inp.hrid] || 0);
+        if (missing <= 1e-9) continue;
+        const ask = views[inp.hrid] && views[inp.hrid].bestAsk;
+        const sub = tree.subs[inp.hrid];
+        const buy = ask != null ? ask * missing : Infinity;
+        const make = sub ? cashNeeded(tree, sub, views, inventory, missing / sub.shape.outCount) : Infinity;
+        const least = Math.min(buy, make);
+        if (isFinite(least)) cash += least;
+    }
+    return cash;
+}
+
+/**
  * Cost per unit of a product just crafted, from what the craft used up.
  * before / after: inventory counts around one item update. Returns {qty, price} or null when unknown.
  */
@@ -700,20 +725,22 @@ function evaluate(ctx) {
         const plan = allLive && multi ? planCraft(tree, views, ctx.inventory, ctx.lots, coins, ctx.xpMult) : null;
         const one = plan ? plan.one : allLive && !multi ? oneCraft(shape, views, ctx.inventory, ctx.lots) : null;
         if (plan && inRange) result = plan.result;
+        // Not even one craft within the coins held; slack while some prices are only the hourly ones
+        const broke = cashNeeded(tree, tree.root, views, ctx.inventory) > coins * (allLive ? 1 : 1.1);
         const craftXp = plan ? plan.one.xp : xp;
         const priceXp = one && one.profit < 0 && craftXp > 0 ? -one.profit / craftXp : null;
         const steps = plan ? plan.steps : [];
         crafts.push({
             product: productHrid, action: recipe.hrid, type: recipe.type,
             shape, items, margin: bc.margin, one, xp: craftXp, steps, priceXp, reason: bc.reason, shares: bc.shares, cost: bc.cost,
-            inRange, reach, allLive, allFresh, oldest, result,
+            inRange, broke, reach, allLive, allFresh, oldest, result,
         });
     }
 
     // Check list: items of in-range crafts, most decisive first
     const score = {};
     for (const c of crafts) {
-        if (!c.inRange) continue;
+        if (!c.inRange || c.broke) continue;
         for (const h of c.items) {
             const share = h === c.product ? 1 : (c.shares[h] || 0) / (c.cost || 1);
             score[h] = (score[h] || 0) + Math.max(share, 0.05);
@@ -733,7 +760,7 @@ function evaluate(ctx) {
 
 // Tests (node) import the pure part and stop here.
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { CW, DEFAULT_WATCH, findRecipe, drinkConcentration, artisanBonus, craftShape, itemView, bestCase, walk, oneCraft, craftTree, simulate, planCraft, craftedLot, evaluate, stockLevels, consumeLots, walkAsks, listingLots };
+    module.exports = { CW, DEFAULT_WATCH, findRecipe, drinkConcentration, artisanBonus, craftShape, itemView, bestCase, walk, oneCraft, craftTree, simulate, planCraft, craftedLot, cashNeeded, evaluate, stockLevels, consumeLots, walkAsks, listingLots };
 } else {
     main();
 }
@@ -1310,9 +1337,9 @@ function main() {
             + '<th title="Largest amount while the total profit stays at zero or above: amount (total profit)">Max amount</th>'
             + '<th title="Amount your current coins can buy the ingredients for, up to the max">Step amount</th><th></th></tr>';
         const amount = (n, capped) => 'x' + (capped ? '≥' : '') + fmt(n);
-        // Nothing to do there: no bid, an ingredient that cannot be had, out of reach, or too little on sale for one plan
+        // Nothing to do there: no bid, an ingredient that cannot be had, out of reach, or too little on sale for one plan, or too expensive
         const unfillable = (c) => c.inRange && c.allLive && !c.result;
-        const dull = (c) => !c.error && (c.margin == null || !c.inRange || unfillable(c));
+        const dull = (c) => !c.error && (c.margin == null || !c.inRange || c.broke || unfillable(c));
         const showAll = GM_getValue('showAll', false);
         const hidden = crafts.filter(dull).length;
         for (const c of crafts) {
