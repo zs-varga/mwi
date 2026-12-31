@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWI Craft Watch
 // @namespace    zs-varga.mwi
-// @version      0.22.0
+// @version      0.23.0
 // @description  Marketplace tab that finds the moments when watched XP crafts reach break-even, using live order books you open plus the hourly market data and the dashboard's range centres. Reads and displays only; it never acts in the game.
 // @match        https://www.milkywayidle.com/*
 // @match        https://milkywayidle.com/*
@@ -524,7 +524,7 @@ function simulate(tree, views, inventory, lots, make, mix, coins, xpMult = {}) {
     let best = { n: 0, profit: 0, made: {} };
     let last = { n: 0, profit: 0, made: {} };
     let affordable = Infinity;
-    let afford = { n: 0, made: {} }; // the largest non-losing amount the coins cover
+    let afford = { n: 0, made: {} }; // the most profitable amount the coins cover
     for (;;) {
         if (n >= MAX_CRAFTS) { capped = true; break; }
         const costBefore = st.cost;
@@ -539,8 +539,10 @@ function simulate(tree, views, inventory, lots, make, mix, coins, xpMult = {}) {
         if (st.cash > coins && affordable === Infinity) affordable = n - 1;
         if (profit >= 0) {
             last = { n, profit, made: { ...st.made } };
-            if (affordable === Infinity) afford = last;
-            if (gain >= 0) best = last;
+            if (gain >= 0) {
+                best = last;
+                if (affordable === Infinity) afford = best;
+            }
         } else if (gain < 0) break;
     }
     // "At least": the visible book ran out while the figure was still growing
@@ -1335,7 +1337,7 @@ function main() {
             + '<th title="Coins lost per XP gained, for one item (only when it loses money)">Price / XP</th>'
             + '<th title="Amount with the highest total profit: amount (total profit)">Optimal</th>'
             + '<th title="Largest amount while the total profit stays at zero or above: amount (total profit)">Max amount</th>'
-            + '<th title="Amount your current coins can buy the ingredients for, up to the max">Step amount</th><th></th></tr>';
+            + '<th title="Amount your current coins can buy the ingredients for, up to the optimal">Step amount</th><th></th></tr>';
         const amount = (n, capped) => 'x' + (capped ? '≥' : '') + fmt(n);
         // Nothing to do there: no bid, an ingredient that cannot be had, out of reach, or too little on sale for one plan, or too expensive
         const unfillable = (c) => c.inRange && c.allLive && !c.result;
@@ -1354,15 +1356,15 @@ function main() {
                 const optClass = r.bestCrafts <= 0 ? 'cw-bad' : r.bestProfit > 0 ? 'cw-good' : '';
                 const optimal = `<td class="${optClass}">${amount(r.bestCrafts, r.bestCapped)} (${coins(r.bestCrafts > 0 ? r.bestProfit : 0)})</td>`;
                 const max = `<td class="${r.crafts <= 0 ? 'cw-bad' : ''}">${amount(r.crafts, r.capped)} (${coins(r.crafts > 0 ? r.profit : 0)})</td>`;
-                const stepN = r.crafts > 0 ? Math.min(r.crafts, r.affordable) : 0;
-                const limited = r.crafts > 0 && r.affordable < r.crafts;
-                const step = `<td class="${limited ? 'cw-warn' : ''}" title="${limited ? 'Limited by your coins' : 'Your coins cover the max amount'}">${fmt(stepN)}</td>`;
+                const stepN = Math.min(r.bestCrafts, r.affordable);
+                const limited = r.affordable < r.bestCrafts;
+                const step = `<td class="${limited ? 'cw-warn' : ''}" title="${limited ? 'Limited by your coins' : 'Your coins cover the optimal amount'}">${fmt(stepN)}</td>`;
                 cells = optimal + max + step;
             }
             const singleClass = !c.one ? '' : c.one.profit >= 0 ? 'cw-good' : c.inRange ? '' : 'cw-muted';
             const single = c.one ? `x1 (${coins(c.one.profit)})` : '';
             // Count for the crafting page: the step amount
-            const goCount = c.result && c.result.crafts > 0 ? Math.min(c.result.crafts, c.result.affordable) : 0;
+            const goCount = c.result ? Math.min(c.result.bestCrafts, c.result.affordable) : 0;
             const goTitle = goCount > 0 ? `Open the crafting page with ${goCount} filled in` : 'Open the crafting page';
             const multi = c.steps && c.steps.length > 0;
             const open = multi && S.expanded.has(c.product);
